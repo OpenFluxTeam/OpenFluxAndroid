@@ -30,6 +30,8 @@ import io.openflux.desktop.model.NetworkKind
 import io.openflux.desktop.model.Profile
 import io.openflux.desktop.model.SplitTunnelMode
 import io.openflux.desktop.model.TrafficStats
+import io.openflux.desktop.model.TransportMetrics
+import io.openflux.desktop.model.TransportRoutingMode
 import io.openflux.desktop.model.TransportType
 import io.openflux.desktop.model.YandexDisk
 import io.openflux.desktop.service.ConnectionService
@@ -576,11 +578,18 @@ class AndroidConnectionService(
                 val upSpeed = if (lastAt == 0L) 0 else ((totalUp - lastUp) / seconds).toLong().coerceAtLeast(0)
                 val downSpeed = if (lastAt == 0L) 0 else ((totalDown - lastDown) / seconds).toLong().coerceAtLeast(0)
                 lastUp = totalUp; lastDown = totalDown; lastAt = now
+                val metrics = MobileTransportBridge.metrics(current.profile.routingMode)
                 _traffic.value = TrafficStats(
-                    upSpeed, downSpeed, totalUp, totalDown,
+                    upBytesPerSec = upSpeed,
+                    downBytesPerSec = downSpeed,
+                    totalUp = totalUp,
+                    totalDown = totalDown,
                     activeTransport = Mobile.currentTransport().orEmpty(),
                     activeTransports = Mobile.currentTransports().orEmpty().split(',').filter(String::isNotEmpty),
                     live = true,
+                    routingMode = metrics.mode,
+                    selectedTransport = metrics.selected,
+                    transports = metrics.list,
                 )
                 // A VPN counts as connected once its interface is up.
                 if (current.kind != Kind.Vpn || current.tunnel != null) {
@@ -594,6 +603,18 @@ class AndroidConnectionService(
             }
             delay(POLL_MS)
         }
+    }
+
+    override fun setRoutingMode(mode: TransportRoutingMode, selected: String) {
+        scope.launch { MobileTransportBridge.setRoutingMode(mode.cliName, selected) }
+    }
+
+    override fun pingTransports(name: String) {
+        scope.launch { MobileTransportBridge.pingTransports(name) }
+    }
+
+    override fun speedTestTransport(name: String) {
+        scope.launch { MobileTransportBridge.speedTestTransport(name) }
     }
 
     private fun markConnected(current: Run) {
@@ -909,5 +930,70 @@ class AndroidConnectionService(
                 else -> LogLevel.Info
             }
         }
+    }
+}
+
+private data class MobileMetricsSnapshot(
+    val mode: TransportRoutingMode,
+    val selected: String,
+    val list: List<TransportMetrics>,
+)
+
+/** Calls the upgraded gomobile methods via reflection so older openflux.aar builds still compile cleanly. */
+private object MobileTransportBridge {
+    private val metricsFn by lazy { runCatching { Mobile::class.java.getMethod("transportMetricsJSON") }.getOrNull() }
+    private val setModeFn by lazy { runCatching { Mobile::class.java.getMethod("setRoutingMode", String::class.java, String::class.java) }.getOrNull() }
+    private val pingFn by lazy { runCatching { Mobile::class.java.getMethod("pingTransports", String::class.java) }.getOrNull() }
+    private val speedFn by lazy { runCatching { Mobile::class.java.getMethod("speedTestTransport", String::class.java) }.getOrNull() }
+
+    fun setRoutingMode(mode: String, selected: String) {
+        runCatching { setModeFn?.invoke(null, mode, selected) }
+    }
+
+    fun pingTransports(name: String) {
+        runCatching { pingFn?.invoke(null, name) }
+    }
+
+    fun speedTestTransport(name: String) {
+        runCatching { speedFn?.invoke(null, name) }
+    }
+
+    fun metrics(fallbackMode: TransportRoutingMode): MobileMetricsSnapshot {
+        val raw = runCatching { metricsFn?.invoke(null) as? String }.getOrNull().orEmpty()
+        if (raw.isEmpty()) return MobileMetricsSnapshot(fallbackMode, "", emptyList())
+        return runCatching {
+            val root = JSONObject(raw)
+            val mode = root.optString("routing_mode", "").let {
+                if (it.isNotBlank()) TransportRoutingMode.fromCli(it) else fallbackMode
+            }
+            val selected = root.optString("selected", "")
+            val arr = root.optJSONArray("transports")
+            val list = buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        add(
+                            TransportMetrics(
+                                name = o.optString("name"),
+                                type = o.optString("type"),
+                                connected = o.optBoolean("connected"),
+                                heard = o.optBoolean("heard"),
+                                active = o.optBoolean("active"),
+                                pingMs = o.optLong("ping_ms", -1L),
+                                rxBytesPerSec = o.optLong("rx_bps", 0L),
+                                txBytesPerSec = o.optLong("tx_bps", 0L),
+                                bytesIn = o.optLong("bytes_in", 0L),
+                                bytesOut = o.optLong("bytes_out", 0L),
+                                probeUpBytesPerSec = o.optLong("probe_up_bps", 0L),
+                                probeDownBytesPerSec = o.optLong("probe_down_bps", 0L),
+                                probing = o.optBoolean("probing", false),
+                                priority = o.optInt("priority", 0),
+                            ),
+                        )
+                    }
+                }
+            }
+            MobileMetricsSnapshot(mode, selected, list)
+        }.getOrElse { MobileMetricsSnapshot(fallbackMode, "", emptyList()) }
     }
 }
