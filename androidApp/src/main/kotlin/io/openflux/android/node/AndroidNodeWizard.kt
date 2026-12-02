@@ -170,6 +170,7 @@ class AndroidNodeWizard(private val accounts: Accounts) : NodeWizardService {
         try {
             accounts.createWizardDocument(fileName, onStep)
         } catch (e: AccountException) {
+            if (e.cancelled) throw e
             throw NodeWizardException(e.message ?: "Не получилось создать документ")
         }
 
