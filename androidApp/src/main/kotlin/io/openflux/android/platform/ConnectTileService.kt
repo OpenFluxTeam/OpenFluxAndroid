@@ -66,8 +66,8 @@ class ConnectTileService : TileService() {
         )
         if (Build.VERSION.SDK_INT >= 29) {
             tile.subtitle = when (state) {
-                is ConnectionState.Connected -> profileName ?: "Подключено"
-                is ConnectionState.Connecting -> "Подключение…"
+                is ConnectionState.Connected -> state.profile.name
+                is ConnectionState.Connecting -> if (state.awaitingVpnPermission) "Разрешите VPN" else "Подключение…"
                 is ConnectionState.Reconnecting -> "Переподключение…"
                 is ConnectionState.Disconnecting -> "Отключение…"
                 is ConnectionState.Failed -> "Не удалось подключиться"
@@ -80,7 +80,9 @@ class ConnectTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val container = app.container
-        if (container.connection.state.value.isActive) {
+        val state = container.connection.state.value
+        if (state is ConnectionState.Disconnecting || (state as? ConnectionState.Connecting)?.awaitingVpnPermission == true) return
+        if (state.isActive) {
             stopConnection(container)
             return
         }

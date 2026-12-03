@@ -3,6 +3,7 @@ package io.openflux.android
 import android.content.Context
 import android.net.Uri
 import android.net.VpnService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -32,13 +33,23 @@ class ActivityBridge {
     }
 
     /** Android's consent to run a VPN; asks the user the first time. */
-    suspend fun prepareVpn(context: Context): Boolean {
-        val intent = VpnService.prepare(context) ?: return true
-        val host = activity ?: return false
-        val result = CompletableDeferred<Boolean>().also { vpn = it }
-        withContext(Dispatchers.Main) { host.launchVpnConsent(intent) }
-        return result.await()
-    }
+    suspend fun prepareVpn(context: Context, onPermissionRequired: () -> Unit): Boolean =
+        withContext(Dispatchers.Main) {
+            val intent = VpnService.prepare(context) ?: return@withContext true
+            val host = activity ?: return@withContext false
+            val result = CompletableDeferred<Boolean>().also { vpn = it }
+            try {
+                onPermissionRequired()
+                host.launchVpnConsent(intent)
+                result.await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IllegalStateException) {
+                false
+            } finally {
+                if (vpn === result) vpn = null
+            }
+        }
 
     suspend fun pickDocument(types: Array<String>): Uri? {
         val host = activity ?: return null

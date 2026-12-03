@@ -82,6 +82,7 @@ class AndroidConnectionService(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     /** connect/disconnect/failures one at a time. */
     private val lifecycle = Mutex()
+    private val starting = java.util.concurrent.atomic.AtomicBoolean()
 
     private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Idle)
     override val state: StateFlow<ConnectionState> = _state.asStateFlow()
@@ -188,16 +189,22 @@ class AndroidConnectionService(
     // ---- connect / disconnect ----
 
     override fun connect(profile: Profile, mode: ConnectionMode?) {
+        if (!starting.compareAndSet(false, true)) return
         captchaSnoozedUntil = 0
         scope.launch {
-            lifecycle.withLock {
-                run?.let { stop(it, restart = true) }
-                begin(profile, mode)
+            try {
+                lifecycle.withLock {
+                    run?.let { stop(it, restart = true) }
+                    begin(profile, mode)
+                }
+            } finally {
+                starting.set(false)
             }
         }
     }
 
     override fun disconnect() {
+        if ((_state.value as? ConnectionState.Connecting)?.awaitingVpnPermission == true) return
         scope.launch { lifecycle.withLock { run?.let { stop(it, restart = false) } } }
     }
 
@@ -229,9 +236,14 @@ class AndroidConnectionService(
             fail(profile, it)
             return
         }
-        if (kind == Kind.Vpn && !bridge.prepareVpn(context)) {
-            fail(profile, "Android не разрешил OpenFlux включить VPN")
-            return
+        if (kind == Kind.Vpn) {
+            val granted = bridge.prepareVpn(context) {
+                _state.value = ConnectionState.Connecting(profile, current.mode, System.currentTimeMillis(), awaitingVpnPermission = true)
+            }
+            if (!granted) {
+                fail(profile, "Разрешите OpenFlux добавить VPN-подключение в системном окне Android.", vpnPermissionDenied = true)
+                return
+            }
         }
         bridge.requestNotifications()
         if (current.useAccountSessions) {
@@ -326,9 +338,9 @@ class AndroidConnectionService(
         }
     }
 
-    private fun fail(profile: Profile, message: String) {
+    private fun fail(profile: Profile, message: String, vpnPermissionDenied: Boolean = false) {
         log(LogLevel.Error, message)
-        _state.value = ConnectionState.Failed(profile, message)
+        _state.value = ConnectionState.Failed(profile, message, vpnPermissionDenied = vpnPermissionDenied)
     }
 
     // ---- the service ----
